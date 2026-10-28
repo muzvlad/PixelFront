@@ -91,7 +91,10 @@ function isAllowed(model: string | null | undefined): boolean {
   const base = baseModelId(model).toLowerCase();
   return allowedModelBases().some((b) => {
     const lb = b.toLowerCase();
-    return base === lb || base.startsWith(`${lb}-`);
+    if (base === lb) return true;
+    if (base.startsWith(`${lb}-`)) return true;
+    if (base.startsWith(`${lb}.`)) return true;
+    return false;
   });
 }
 
