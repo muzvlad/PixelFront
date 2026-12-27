@@ -709,15 +709,23 @@ export async function renderTextToPngsWithCharLimit(
 
   const images: RenderedImage[] = [];
   let slotCursor = 0;
+  // Collect all page chunks first (synchronous), then render in parallel —
+  // each page's encodeGrayPng is independent CPU/stream work.
+  const chunks: Array<{ chunk: string; slotChunk?: string }> = [];
   for (const page of splitWrappedLinesIntoReadablePages(lines, linesPerImg, maxCharsPerImage)) {
     const chunk = page.join('\n');
     const slotChunk = slotLines
       ? slotLines.slice(slotCursor, slotCursor + page.length).join('\n')
       : undefined;
     slotCursor += page.length;
-    images.push(await renderChunkToPng(chunk, cols, style, maxHeightPx, slotChunk));
+    chunks.push({ chunk, slotChunk });
   }
-  return images;
+  const rendered = await Promise.all(
+    chunks.map((c) =>
+      renderChunkToPng(c.chunk, cols, style, maxHeightPx, c.slotChunk),
+    ),
+  );
+  return rendered;
 }
 
 export async function renderTextToPngs(
@@ -858,6 +866,9 @@ export async function renderTextToPngsMultiCol(
     linesPerImage,
     READABLE_CHARS_PER_IMAGE * Math.max(1, numCols | 0),
   );
+  // Pre-compute chars per page (sequential dependency on coveredChars), then
+  // render all pages in parallel — each encodeGrayPng is independent.
+  const chunks: Array<{ slice: string[]; chars: number; isLast: boolean }> = [];
   for (let i = 0; i < pages.length; i++) {
     const slice = pages[i]!;
     const isLast = i === pages.length - 1;
@@ -871,8 +882,20 @@ export async function renderTextToPngsMultiCol(
       chars = n;
     }
     coveredChars += chars;
-    images.push(await renderMultiColChunkFromLines(slice, cols, numCols, chars, linesPerImg));
+    chunks.push({ slice, chars, isLast });
   }
+  const rendered = await Promise.all(
+    chunks.map((c) =>
+      renderMultiColChunkFromLines(
+        c.slice,
+        cols,
+        numCols,
+        c.chars,
+        linesPerImg,
+      ),
+    ),
+  );
+  return rendered;
   return images;
 }
 

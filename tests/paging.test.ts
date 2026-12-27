@@ -357,7 +357,7 @@ describe('paging end-to-end (transformRequest)', () => {
 
   it('pages dense medium tool_results instead of packing them into one image', async () => {
     const lockish = Array.from({ length: 600 }, (_, i) =>
-      `  pkg-${i}@npm:1.${i}.0(peer@npm:^${i}.0.0)(typescript@npm:^5.${i % 10}.0): checksum=${'a'.repeat(24)}`,
+      `  pkg-${i}@npm:1.${i}.0(peer@npm:^${i}.0.0)(typescript@npm:^5.${i % 10}.0): checksum=${'x'.repeat(24)}`,
     ).join('\n');
     // > 2 dense pages (DENSE_CONTENT_CHARS_PER_IMAGE = 28,080) so it genuinely
     // pages, while 600 short rows / 90 per page = 7 images stays under the ≤10

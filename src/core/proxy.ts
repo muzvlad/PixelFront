@@ -51,6 +51,9 @@ export interface ProxyConfig {
   transform?: TransformOptions | (() => TransformOptions);
   /** Called after every request — useful for logging / metrics in the host. */
   onRequest?: (event: ProxyEvent) => void | Promise<void>;
+  /** Upstream fetch timeout in ms. Defaults to 60_000. Set 0 or negative to
+   *  disable (not recommended). */
+  upstreamTimeoutMs?: number;
 }
 
 export interface ProxyEvent {
@@ -485,6 +488,7 @@ function teeForUsage(res: Response): {
 
 const DEFAULT_UPSTREAM = 'https://api.anthropic.com';
 const DEFAULT_OPENAI_UPSTREAM = 'https://api.openai.com';
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 60_000;
 
 /** Headers we strip on the way out — they're hop-by-hop or proxy-injected. */
 const STRIP_REQ_HEADERS = new Set([
@@ -824,7 +828,7 @@ export function createProxy(config: ProxyConfig = {}) {
           reqBodySha8 = await sha8Bytes(r.body);
         }
 
-        if (isMessages) {
+        if (isMessages || isOpenAIChat || isOpenAIResponses) {
           baselineStatusApplies = true;
           // Probes fire on the ORIGINAL body before the main forward so all three overlap.
           // count_tokens is not billed; ~30-80ms latency is hidden by the main forward.
@@ -834,7 +838,7 @@ export function createProxy(config: ProxyConfig = {}) {
             ctHeaders.set('content-type', 'application/json');
             if (config.apiKey) ctHeaders.set('x-api-key', config.apiKey);
             // Mirror the actual outbound request base+path: count_tokens lives at
-            // `<messages-path>/count_tokens`, so provider-prefixed routes like
+            // `<path>/count_tokens`, so provider-prefixed routes like
             // `/anthropic/messages` probe `/anthropic/messages/count_tokens`.
             // A matched compatible provider (e.g. GO MiniMax → zen/go) probes
             // against ITS upstream, not the default Anthropic base.
@@ -852,6 +856,10 @@ export function createProxy(config: ProxyConfig = {}) {
                 new Headers(ctHeaders),
               );
             }
+          } else {
+            // count_tokens body couldn't be shaped (e.g. Responses API uses
+            // `input` not `messages`). Baseline stays unmeasured; estimate
+            // path in fire() handles it via baselineProbeStatus: 'estimate'.
           }
         }
       } catch (e) {
@@ -890,21 +898,39 @@ export function createProxy(config: ProxyConfig = {}) {
     const outPath = isOpenAIPath && routes.stripOpenAIV1 ? path.replace(/^\/v1(?=\/)/, '') : path;
     const upstreamUrl = upstreamBase + outPath;
     let upstreamRes: Response;
+    // Upstream fetch with abort timeout so a hung upstream can't hold the
+    // connection (and server slot) forever. 504 is returned on timeout.
+    const timeoutMs = config.upstreamTimeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS;
+    const controller = new AbortController();
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    if (timeoutMs > 0) {
+      timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    }
     try {
       upstreamRes = await fetch(upstreamUrl, {
         method: req.method,
         headers: outHeaders,
         body: bodyOut,
+        signal: controller.signal,
         // duplex is required by spec when sending a stream as body
         ...(bodyOut instanceof ReadableStream ? { duplex: 'half' } : {}),
       } as RequestInit);
     } catch (e) {
+      clearTimeout(timeoutId);
+      if ((e as Error).name === 'AbortError') {
+        fire(504, info, `upstream_timeout: ${upstreamUrl}`);
+        return new Response(JSON.stringify({ error: 'pxpipe upstream timeout' }), {
+          status: 504,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
       fire(502, info, `upstream_error: ${(e as Error).message}`);
       return new Response(JSON.stringify({ error: 'pxpipe upstream unreachable' }), {
         status: 502,
         headers: { 'content-type': 'application/json' },
       });
     }
+    clearTimeout(timeoutId);
 
     const firstByteMs = Date.now() - t0;
 

@@ -499,6 +499,15 @@ export class DashboardState {
    *  cited the superseded dead verdict. Verbatim recall is still lossy;
    *  the dashboard toggle remains the kill switch. See FINDINGS.md. */
   private compressionEnabled = true;
+  /** Verbatim guard: when true, blocks matching hash/UUID/hex/path patterns
+   *  are pinned as text instead of being imaged. Defaults to TRUE. Controlled
+   *  by the dashboard verbatim-guard toggle so the operator can disable it
+   *  for maximum compression at the cost of verbatim risk. See SPEC-024. */
+  private verbatimGuardEnabled = true;
+  /** Anti-flap burn master switch. When true, priorWarmTokens/priorWarmImageTokens
+   *  are non-zero and pin the session in its current compression mode. Defaults
+   *  to TRUE. Controlled by the dashboard runtime toggle. See SPEC-026. */
+  private flapBurnEnabled = true;
   /** Recent requests' transform breakdowns, for the Context Map panel + its
    *  history selector. In-memory ring, newest last. */
   private contextHistory: ContextMapData[] = [];
@@ -507,6 +516,18 @@ export class DashboardState {
   }
   getCompressionEnabled(): boolean {
     return this.compressionEnabled;
+  }
+  getVerbatimGuardEnabled(): boolean {
+    return this.verbatimGuardEnabled;
+  }
+  setVerbatimGuardEnabled(on: boolean): void {
+    this.verbatimGuardEnabled = on;
+  }
+  getFlapBurnEnabled(): boolean {
+    return this.flapBurnEnabled;
+  }
+  setFlapBurnEnabled(on: boolean): void {
+    this.flapBurnEnabled = on;
   }
   /** Resolved disk paths for the events.jsonl + 4xx-bodies sidecar dir. The
    *  new sessions / cleanup endpoints need this; legacy callers that don't
@@ -1284,6 +1305,8 @@ export class DashboardState {
       events_with_measurement: this.totals.eventsWithMeasurement,
       uptime_sec: uptimeSec,
       compression_enabled: this.compressionEnabled,
+      verbatim_guard_enabled: this.verbatimGuardEnabled,
+      flap_burn_enabled: this.flapBurnEnabled,
     };
     return new Response(JSON.stringify(payload, null, 2), {
       headers: { 'content-type': 'application/json' },
@@ -1485,6 +1508,24 @@ export class DashboardState {
     return jsonResponse({ compression_enabled: on });
   }
 
+  /** POST /api/verbatim-guard — flip the verbatim guard runtime switch.
+   *  Body: { enabled: boolean }. Returns the new state. In-memory only;
+   *  restart resets to the default (on). */
+  handleVerbatimGuardToggle(body: { enabled?: unknown }): Response {
+    const on = body.enabled === true;
+    this.verbatimGuardEnabled = on;
+    return jsonResponse({ verbatim_guard_enabled: on });
+  }
+
+  /** POST /api/flap-burn — flip the anti-flap burn runtime switch.
+   *  Body: { enabled: boolean }. Returns the new state. In-memory only;
+   *  restart resets to the default (on). */
+  handleFlapBurnToggle(body: { enabled?: unknown }): Response {
+    const on = body.enabled === true;
+    this.flapBurnEnabled = on;
+    return jsonResponse({ flap_burn_enabled: on });
+  }
+
   /** POST /fragments/models — add/remove ONE model (Claude or GPT) from the
    *  runtime compress scope. In-memory only; restart resets to the PXPIPE_MODELS
    *  env / built-in default. The model checks read this live. */
@@ -1533,6 +1574,8 @@ export type DashboardRoute =
   | { kind: 'api-stats' } // /api/stats.json
   | { kind: 'current-session' } // /api/current-session.json
   | { kind: 'api-compression' } // /api/compression (POST {enabled}) — runtime kill switch
+  | { kind: 'api-verbatim-guard' } // /api/verbatim-guard (POST {enabled}) — verbatim guard
+  | { kind: 'api-flap-burn' } // /api/flap-burn (POST {enabled}) — anti-flap burn
   | { kind: 'api-image-source' } // /api/image-source[?id=N] — source text behind a rendered PNG
   | { kind: 'playground-compress' } // /compress — manual playground, returns one PNG
   | { kind: 'playground-compress-all' } // /compress/all — manual playground, returns all pages as JSON
@@ -1557,6 +1600,8 @@ export function dashboardPath(pathname: string): DashboardRoute | null {
   if (p === '/api/stats.json') return { kind: 'api-stats' };
   if (p === '/api/current-session.json') return { kind: 'current-session' };
   if (p === '/api/compression') return { kind: 'api-compression' };
+  if (p === '/api/verbatim-guard') return { kind: 'api-verbatim-guard' };
+  if (p === '/api/flap-burn') return { kind: 'api-flap-burn' };
   if (p === '/api/image-source') return { kind: 'api-image-source' };
   if (p === '/compress') return { kind: 'playground-compress' };
   if (p === '/compress/all') return { kind: 'playground-compress-all' };

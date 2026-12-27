@@ -14,6 +14,7 @@ import * as os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { renderTextToImages } from './core/library.js';
 import { createProxy, parseGatewayHeaders, resolveUpstreams, type ProxyConfig, type CompatibleProvider } from './core/proxy.js';
+import { containsVerbatim } from './core/transform.js';
 import {
   parseExportArgv,
   runExportCore,
@@ -56,6 +57,16 @@ interface RuntimeConfig {
   gatewayBaseUrl?: string;
   gatewayHeaders?: Record<string, string>;
   eventsFile: string;
+  /** Upstream fetch timeout in ms (PXPIPE_UPSTREAM_TIMEOUT_MS). */
+  upstreamTimeoutMs: number;
+  /** Anti-flap burn tokens (PXPIPE_FLAP_BURN_TOKENS). 0 disables burn. */
+  flapBurnTokens: number;
+  /** Anti-flap burn master switch (PXPIPE_FLAP_BURN). */
+  flapBurnEnabled: boolean;
+  /** Bearer token for dashboard auth (PXPIPE_DASHBOARD_TOKEN). */
+  dashboardToken?: string;
+  /** Allow unauthenticated dashboard on non-loopback (PXPIPE_DASHBOARD_INSECURE). */
+  dashboardInsecure: boolean;
 }
 
 const DEFAULT_CONFIG_FILE = path.join(os.homedir(), '.config', 'pxpipe', 'config.json');
@@ -78,6 +89,21 @@ function applyConfigFileDefaults(): void {
   if (cfg.models !== undefined && process.env.PXPIPE_MODELS === undefined) {
     process.env.PXPIPE_MODELS = cfg.models;
   }
+}
+
+/** Bearer-токен для дашборда. Возвращает true, если auth не требуется
+ *  (токен не задан) или если клиент прислал верный токен.
+ *  Защищаются только локальные dashboard-роуты; прокси (/v1/messages и т.д.)
+ *  никогда не требуют auth. */
+function requireDashboardAuth(
+  req: IncomingMessage,
+  cfg: RuntimeConfig,
+): boolean {
+  const token = cfg.dashboardToken;
+  if (!token) return true; // auth не настроен — открыто (по умолчанию loopback-only)
+  const auth = req.headers['authorization'];
+  const expected = `Bearer ${token}`;
+  return auth === expected;
 }
 
 function parseCli(argv: string[]): RuntimeConfig {
@@ -115,6 +141,11 @@ function parseCli(argv: string[]): RuntimeConfig {
     eventsFile:
       process.env.PXPIPE_LOG ??
       path.join(os.homedir(), '.pxpipe', 'events.jsonl'),
+    upstreamTimeoutMs: Number(process.env.PXPIPE_UPSTREAM_TIMEOUT_MS ?? 60_000),
+    flapBurnTokens: Number(process.env.PXPIPE_FLAP_BURN_TOKENS ?? 5000),
+    flapBurnEnabled: !/^(0|false|no|off|none)$/i.test(process.env.PXPIPE_FLAP_BURN ?? '1'),
+    dashboardToken: process.env.PXPIPE_DASHBOARD_TOKEN || undefined,
+    dashboardInsecure: /^(1|true|yes|on)$/i.test(process.env.PXPIPE_DASHBOARD_INSECURE ?? ''),
   };
 }
 
@@ -558,6 +589,44 @@ async function dispatchDashboard(
         );
       }
       return dashboard.handleCompressionToggle({ enabled: body.enabled });
+    }
+    case 'api-verbatim-guard': {
+      if (method !== 'POST') {
+        return new Response(
+          JSON.stringify({ error: 'use POST' }),
+          { status: 405, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      let body: Record<string, unknown> = {};
+      try {
+        const raw = await readRequestBody(req);
+        body = raw ? JSON.parse(raw) : {};
+      } catch (e) {
+        return new Response(
+          JSON.stringify({ error: 'bad request body', detail: (e as Error).message }),
+          { status: 400, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return dashboard.handleVerbatimGuardToggle({ enabled: body.enabled });
+    }
+    case 'api-flap-burn': {
+      if (method !== 'POST') {
+        return new Response(
+          JSON.stringify({ error: 'use POST' }),
+          { status: 405, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      let body: Record<string, unknown> = {};
+      try {
+        const raw = await readRequestBody(req);
+        body = raw ? JSON.parse(raw) : {};
+      } catch (e) {
+        return new Response(
+          JSON.stringify({ error: 'bad request body', detail: (e as Error).message }),
+          { status: 400, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return dashboard.handleFlapBurnToggle({ enabled: body.enabled });
     }
     case 'playground-compress':
       return handlePlaygroundCompress(req, /* allPages */ false);
@@ -1148,6 +1217,7 @@ async function main(): Promise<void> {
     openAIUpstream: opts.openAIUpstream,
     openAIApiKey: opts.openAIApiKey,
     compatibleProviders: opts.compatibleProviders,
+    upstreamTimeoutMs: opts.upstreamTimeoutMs,
     // Per-request transform options:
     //   1. Runtime kill switch — when the dashboard "passthrough" toggle
     //      is off, force compress=false so /v1/messages forwards
@@ -1161,7 +1231,18 @@ async function main(): Promise<void> {
       // (The dashboard kill switch does the same thing at runtime.)
       if (forcePassthrough || !dashboard.getCompressionEnabled()) return { compress: false };
       // Active path: use DEFAULTS in transform.ts for break-even gating.
-      return {};
+      // When the dashboard verbatim guard is off, override keepSharp to image
+      // everything (maximum compression, verbatim risk accepted).
+      if (!dashboard.getVerbatimGuardEnabled()) {
+        return { keepSharp: () => false };
+      }
+      // Anti-flap burn: symmetric priorWarmTokens/priorWarmImageTokens pin the
+      // session in its current mode until per-turn savings exceed the burn cost.
+      // Dashboard can disable via runtime toggle (PXPIPE_FLAP_BURN=0 at startup).
+      const burn = dashboard.getFlapBurnEnabled()
+        ? { priorWarmTokens: opts.flapBurnTokens, priorWarmImageTokens: opts.flapBurnTokens }
+        : { priorWarmTokens: 0, priorWarmImageTokens: 0 };
+      return { ...burn };
     },
     onRequest: async (e) => {
       // Feed the dashboard BEFORE tracker.emit — toTrackEvent strips
@@ -1254,6 +1335,16 @@ async function main(): Promise<void> {
 
         const route = dashboardPath(url.pathname);
         if (route) {
+          // Dashboard auth: Bearer token on /api/* and /fragments/* and /.
+          // Proxy paths (/v1/messages etc.) are never protected — only the
+          // local dashboard UI + admin endpoints.
+          if (!requireDashboardAuth(req, opts)) {
+            res.statusCode = 401;
+            res.setHeader('www-authenticate', 'Bearer');
+            res.setHeader('content-type', 'application/json');
+            res.end(JSON.stringify({ error: 'dashboard auth required' }));
+            return;
+          }
           const webRes = await dispatchDashboard(dashboard, route, req, url, opts.port);
           if (webRes) {
             await writeWebResponse(webRes, res);
@@ -1288,11 +1379,22 @@ async function main(): Promise<void> {
     status('notice', `дашборд: ${bright(`http://127.0.0.1:${opts.port}/`)} ⧉`);
     status('start', `слушаю на http://${displayHost}:${opts.port}`);
     if (!isLoopbackHost) {
-      warn(
-        `прокси привязан к ${opts.host} — дашборд без аутентификации ` +
-          `(захваченный контекст запросов + kill switch) доступен извне сети. ` +
-          `Уберите HOST, чтобы ограничить loopback.`,
-      );
+      if (opts.dashboardToken) {
+        status('notice', `дашборд защищён Bearer-токеном (PXPIPE_DASHBOARD_TOKEN)`);
+      } else if (opts.dashboardInsecure) {
+        warn(
+          `ВНИМАНИЕ: дашборд доступен на ${opts.host} БЕЗ аутентификации ` +
+            `(PXPIPE_DASHBOARD_INSECURE=1). Захваченный контекст запросов + kill switch ` +
+            `доступны извне сети.`,
+        );
+      } else {
+        error(
+          `прокси привязан к ${opts.host}, но дашборд не защищён. ` +
+            `Установите PXPIPE_DASHBOARD_TOKEN или PXPIPE_DASHBOARD_INSECURE=1, ` +
+            `или уберите HOST (по умолчанию 127.0.0.1 — только loopback).`,
+        );
+        process.exit(2);
+      }
     }
     const routes = resolveUpstreams(config);
     status('process', `anthropic upstream → ${routes.anthropic}`);

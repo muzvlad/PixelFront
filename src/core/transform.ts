@@ -32,6 +32,7 @@ import {
   DENSE_CONTENT_CHARS_PER_IMAGE,
   DENSE_CONTENT_COLS,
   DENSE_RENDER_STYLE,
+  measureLineCols,
   renderTextToPngsWithCharLimit,
 } from './render.js';
 import { factSheetText } from './factsheet.js';
@@ -137,14 +138,22 @@ const DEFAULTS: Required<TransformOptions> = {
   // 313 cols × 5 px + 8 px pad = 1573 px slab width (under 2000 px ceiling).
   cols: 313,
   maxImagesPerToolResult: 10,
-  charsPerToken: 4,
+  // Same value as CHARS_PER_TOKEN (declared below) — hardcoded here because
+  // DEFAULTS precedes CHARS_PER_TOKEN in source order.
+  charsPerToken: 2.0,
   historyAmortizationHorizon: 1,
-  priorWarmTokens: 0,
-  priorWarmImageTokens: 0,
+  // priorWarm* = symmetric anti-flap burn. A warm prefix (5000 tokens ≈ one
+  // typical cacheable slab) is invalidated whenever the mode flips; paying
+  // cache_create (1.25×) instead of cache_read (0.10×) on the flip creates a
+  // ~5750 effective-token penalty that pins the session in its current mode
+  // until per-turn savings exceed it. Set to 0 via PXPIPE_FLAP_BURN=0 to
+  // disable (not recommended).
+  priorWarmTokens: 5000,
+  priorWarmImageTokens: 5000,
   // Multi-col off: single-col slab already holds ~50k chars; extra OCR risk not worth it.
   multiCol: 1,
   reflow: true,
-  keepSharp: () => false,
+  keepSharp: (block) => containsVerbatim(block.text),
   emitRecoverable: false,
   // GPT-only knobs; the Anthropic transform ignores them but Required<> needs them.
   collapseHistory: true,
@@ -155,24 +164,76 @@ const DEFAULTS: Required<TransformOptions> = {
 //
 // Image token cost is computed from pixel area (Anthropic formula: w×h/750,
 // empirically accurate to ~5% on dense PNGs). Constants bias CONSERVATIVE:
-// CHARS_PER_TOKEN=4 under-estimates text savings; multi-col cost is linearly
+// CHARS_PER_TOKEN=2 under-estimates text savings; multi-col cost is linearly
 // scaled from single-col + 10% margin. Mispredictions leave money on the
 // table; they never generate net-loss images.
 
-/** English ~4 chars per token average (conservative for code/JSON content). */
-const CHARS_PER_TOKEN = 4;
+/** Единый chars-per-token для всех путей сжатия (slab, reminder, tool_result, history).
+ *  Консервативное значение для dense кода/JSON: ~2 chars/token (empirically ~1.91 on
+ *  Opus 4.7 tokenizer, N=391). Переопределяется через TransformOptions.charsPerToken.
+ *  Старые имена SLAB_CHARS_PER_TOKEN / HISTORY_CHARS_PER_TOKEN оставлены как алиасы
+ *  для обратной совместимости, но указывают на ту же константу. */
+export const CHARS_PER_TOKEN = 2.0;
 
-/** Empirical cpt for the system-slab path (Opus 4.7 tokenizer, N=391, observed 1.91).
- *  Slab-specific because reminders/tool_results have unknown shape; those stay at 4. */
-export const SLAB_CHARS_PER_TOKEN = 2.0;
+/** @deprecated Use `CHARS_PER_TOKEN`. Same value, kept for backward compatibility. */
+export const SLAB_CHARS_PER_TOKEN = CHARS_PER_TOKEN;
+
+// ===== Verbatim guard (SPEC-024) ============================================
+// Patterns whose content must survive byte-exact: hashes, UUIDs, hex IDs,
+// base64-like tokens, file paths. Blocks matching these are pinned as text
+// (keepSharp=true) by default — the vision path cannot be trusted with
+// verbatim recall (silent misreads, FINDINGS.md).
+
+/** User-supplied extra regex patterns (flags already applied). */
+export interface VerbatimGuardConfig {
+  /** Additional patterns beyond the builtins. */
+  readonly extraPatterns?: RegExp[];
+  /** When true, only `extraPatterns` are consulted (builtins disabled). */
+  readonly disableBuiltins?: boolean;
+}
+
+/** Built-in patterns for content requiring verbatim fidelity. */
+export const VERBATIM_BUILTIN_PATTERNS: ReadonlyArray<RegExp> = [
+  // SHA-1 / SHA-256 / SHA-512 hex digests
+  /\b[0-9a-fA-F]{40}\b/,
+  /\b[0-9a-fA-F]{64}\b/,
+  /\b[0-9a-fA-F]{128}\b/,
+  // UUID (any version)
+  /\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/,
+  // Hex string 12+ chars (needle IDs, short hashes, keys)
+  /\b[0-9a-fA-F]{12,}\b/,
+  // Base64-like token 20+ chars with at least one base64-specific symbol
+  // (+, /, or =) — API keys, JWT segments. Pure alphanumeric runs (e.g.
+  // 'x'*50000 test filler) don't match; hex keys are caught by the hex rules.
+  /\b[A-Za-z0-9+/]{10,}[+/=][A-Za-z0-9+/]{0,10}={0,2}\b/,
+  // POSIX-ish absolute path with extension
+  /(?:^|[\s>])(?:[/\\])(?:[\w\-./]+)+\.[A-Za-z]{1,6}(?:\b|$)/,
+  // Windows path with drive letter and extension
+  /\b[A-Za-z]:\\(?:[\w\-]+\\)*[\w\-.]+\.[A-Za-z]{1,6}\b/,
+];
+
+/** Test whether `text` contains any verbatim pattern. */
+export function containsVerbatim(
+  text: string,
+  cfg: VerbatimGuardConfig = {},
+): boolean {
+  const patterns = cfg.disableBuiltins
+    ? (cfg.extraPatterns ?? [])
+    : [...VERBATIM_BUILTIN_PATTERNS, ...(cfg.extraPatterns ?? [])];
+  for (const re of patterns) {
+    if (re.test(text)) return true;
+  }
+  return false;
+}
+
+// ============================================================================
 
 // Tools whose stub description keeps a live-text read-before-edit precondition
 // when full docs move into the imaged Tool Reference (read-gate audit, 2026-07-03).
 const READ_FIRST_TOOLS = new Set(['Edit', 'Write', 'NotebookEdit']);
 
-/** Empirical cpt for the history-collapse path (same Opus 4.7 telemetry as SLAB_CHARS_PER_TOKEN).
- *  History is even denser (tool_use JSON dominates), so 2.0 is doubly conservative. */
-export const HISTORY_CHARS_PER_TOKEN = 2.0;
+/** @deprecated Use `CHARS_PER_TOKEN`. Same value, kept for backward compatibility. */
+export const HISTORY_CHARS_PER_TOKEN = CHARS_PER_TOKEN;
 
 /** Chars-per-token for the `pxpipe export` *reporting* estimate (factsheet & savings %).
  *  Less conservative than the gate's CHARS_PER_TOKEN=4: reporting wants an accurate
@@ -603,6 +664,9 @@ export interface TransformInfo {
     | 'too_many_images'
     | 'render_empty'
     | 'collapsed';
+  /** True when history was already collapsed by an early-exit path. Prevents
+   *  the main-path collapseHistory from running a second time. */
+  historyAlreadyCollapsed?: boolean;
   /** Token count of the pre-compression body from /v1/messages/count_tokens (free).
    *  Absent when probe failed — event excluded from savings rollup. */
   baselineTokens?: number;
@@ -1068,7 +1132,8 @@ function lineRows(line: string, cols: number): number {
 }
 
 /** Visual row count after soft-wrap at `cols`. Both `\n` and the ↵ sentinel
- *  end a row; ↵ occupies a cell on the line it terminates. */
+ *  end a row; ↵ occupies a cell on the line it terminates. Wide (CJK)
+ *  codepoints count as 2 cells so CJK-heavy content isn't under-budgeted. */
 function countVisualRows(text: string, cols: number): number {
   let rows = 0;
   let lineStart = 0;
@@ -1077,9 +1142,11 @@ function countVisualRows(text: string, cols: number): number {
     const cc = i < len ? text.charCodeAt(i) : -1;
     const isSentinel = cc === 0x21b5 /* ↵ */;
     if (i === len || cc === 10 /* \n */ || isSentinel) {
-      // ↵ renders as a glyph on the line it ends — count it in the length.
-      const lineLen = (isSentinel ? i + 1 : i) - lineStart;
-      rows += Math.max(1, Math.ceil(lineLen / cols));
+      // Cell-aware: wide CJK = 2 cells, so use measureLineCols instead of
+      // raw code-unit length. This prevents under-predicting image count
+      // for CJK-heavy tool output / logs. ↵ occupies 1 cell on its line.
+      const cellWidth = measureLineCols(text.slice(lineStart, i)) + (isSentinel ? 1 : 0);
+      rows += Math.max(1, Math.ceil(cellWidth / cols));
       lineStart = i + 1;
     }
   }
@@ -1432,6 +1499,7 @@ async function runHistoryCollapseAndFinalize(
       info.historyImageSha = await historyImageSha8(newMessages);
       bumpBucket(info, 'history', histInfo.collapsedChars);
       collapsedFlag = true;
+      info.historyAlreadyCollapsed = true;
     } else if (histInfo.reason) {
       info.historyReason = histInfo.reason;
     }
@@ -2041,47 +2109,52 @@ export async function transformRequest(
       );
     };
     const slabAnchorIdx = (req.messages ?? []).findIndex((m) => m.role === 'user');
-    const { messages: newMessages, info: histInfo } = await collapseHistory(
-      req.messages,
-      historyProfitable,
-      { cols: o.cols, protectedPrefix: slabAnchorIdx >= 0 ? slabAnchorIdx + 1 : 0, reflow: o.reflow },
-    );
-    if (histInfo.collapsedTurns > 0) {
-      req.messages = newMessages;
-      info.collapsedTurns = histInfo.collapsedTurns;
-      info.collapsedChars = histInfo.collapsedChars;
-      info.collapsedImages = histInfo.collapsedImages;
-      info.imageCount += histInfo.collapsedImages;
-      info.imageBytes += histInfo.collapsedImageBytes;
-      info.imagePixels = (info.imagePixels ?? 0) + histInfo.collapsedImagePixels;
-      // Register the rendered (colored) history PNGs into the dashboard image ring
-      // so they are visible, not merely counted. Every other image path feeds this.
-      // imagePngs + imageDims must be pushed in lockstep (ring reads them parallel).
-      (info.imagePngs ??= []).push(...histInfo.collapsedPngs);
-      (info.imageDims ??= []).push(...histInfo.collapsedImageDims);
-      info.droppedChars = (info.droppedChars ?? 0) + histInfo.droppedChars;
-      for (const [cp, n] of histInfo.droppedCodepoints) {
-        droppedCodepoints.set(cp, (droppedCodepoints.get(cp) ?? 0) + n);
+    // Skip if history was already collapsed by an early-exit path — prevents
+    // double-collapse and protects the slab cache anchor.
+    if (!info.historyAlreadyCollapsed) {
+      const { messages: newMessages, info: histInfo } = await collapseHistory(
+        req.messages,
+        historyProfitable,
+        { cols: o.cols, protectedPrefix: slabAnchorIdx >= 0 ? slabAnchorIdx + 1 : 0, reflow: o.reflow },
+      );
+      if (histInfo.collapsedTurns > 0) {
+        req.messages = newMessages;
+        info.collapsedTurns = histInfo.collapsedTurns;
+        info.collapsedChars = histInfo.collapsedChars;
+        info.collapsedImages = histInfo.collapsedImages;
+        info.imageCount += histInfo.collapsedImages;
+        info.imageBytes += histInfo.collapsedImageBytes;
+        info.imagePixels = (info.imagePixels ?? 0) + histInfo.collapsedImagePixels;
+        // Register the rendered (colored) history PNGs into the dashboard image ring
+        // so they are visible, not merely counted. Every other image path feeds this.
+        // imagePngs + imageDims must be pushed in lockstep (ring reads them parallel).
+        (info.imagePngs ??= []).push(...histInfo.collapsedPngs);
+        (info.imageDims ??= []).push(...histInfo.collapsedImageDims);
+        info.droppedChars = (info.droppedChars ?? 0) + histInfo.droppedChars;
+        for (const [cp, n] of histInfo.droppedCodepoints) {
+          droppedCodepoints.set(cp, (droppedCodepoints.get(cp) ?? 0) + n);
+        }
+        info.historyReason = 'collapsed';
+        info.historyTextChars = histInfo.collapsedChars;
+        info.historyImageSha = await historyImageSha8(newMessages);
+        bumpBucket(info, 'history', histInfo.collapsedChars);
+        // Move the single cache anchor onto the history image so slab + history
+        // cache as one stable prefix (created once, then read), instead of the
+        // history image re-creating whenever the caller's downstream marker moves.
+        //
+        // ONLY when collapseHistory pinned a byte-frozen carry-over chunk. On the
+        // session's FIRST collapse the range fits in one freeze window, no carry-over
+        // exists (ordinal undefined), and relocating would land the anchor on the
+        // newest still-growing history image — a volatile breakpoint that forced a
+        // one-time full-prefix rewrite (~53k tokens/session). Leave the anchor on
+        // the byte-stable slab image until a frozen chunk exists to pin to.
+        if (histInfo.carryOverImageOrdinal !== undefined) {
+          relocateAnchorToHistoryImage(req.messages, histInfo.carryOverImageOrdinal);
+        }
+      } else if (histInfo.reason) {
+        info.historyReason = histInfo.reason;
       }
-      info.historyReason = 'collapsed';
-      info.historyTextChars = histInfo.collapsedChars;
-      info.historyImageSha = await historyImageSha8(newMessages);
-      bumpBucket(info, 'history', histInfo.collapsedChars);
-      // Move the single cache anchor onto the history image so slab + history
-      // cache as one stable prefix (created once, then read), instead of the
-      // history image re-creating whenever the caller's downstream marker moves.
-      //
-      // ONLY when collapseHistory pinned a byte-frozen carry-over chunk. On the
-      // session's FIRST collapse the range fits in one freeze window, no carry-over
-      // exists (ordinal undefined), and relocating would land the anchor on the
-      // newest still-growing history image — a volatile breakpoint that forced a
-      // one-time full-prefix rewrite (~53k tokens/session). Leave the anchor on
-      // the byte-stable slab image until a frozen chunk exists to pin to.
-      if (histInfo.carryOverImageOrdinal !== undefined) {
-        relocateAnchorToHistoryImage(req.messages, histInfo.carryOverImageOrdinal);
-      }
-    } else if (histInfo.reason) {
-      info.historyReason = histInfo.reason;
+      info.historyAlreadyCollapsed = true;
     }
   }
 

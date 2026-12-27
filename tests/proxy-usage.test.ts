@@ -243,17 +243,20 @@ describe('proxy usage extraction', () => {
     await new Promise((r) => setTimeout(r, 20));
     restore();
 
-    expect(upstreamRequests).toHaveLength(1);
-    expect(upstreamRequests[0]!.url).toBe('https://api.openai.test/v1/chat/completions');
-    expect(upstreamRequests[0]!.headers.get('authorization')).toBe('Bearer sk-test');
-    const sent = JSON.parse(await upstreamRequests[0]!.text()) as any;
+    expect(upstreamRequests).toHaveLength(2);
+    // Request 0: count_tokens probe; Request 1: main forward.
+    const mainReq = upstreamRequests[1]!;
+    expect(mainReq.url).toBe('https://api.openai.test/v1/chat/completions');
+    expect(mainReq.headers.get('authorization')).toBe('Bearer sk-test');
+    const sent = JSON.parse(await mainReq.text()) as any;
     const firstUser = sent.messages.find((m: any) => m.role === 'user');
     expect(firstUser.content[0].type).toBe('image_url');
     expect(firstUser.content[0].image_url.url).toMatch(/^data:image\/png;base64,/);
     expect(captured).toBeDefined();
     expect(captured!.usage?.input_tokens).toBe(55);
     expect(captured!.usage?.output_tokens).toBe(7);
-    expect(captured!.info?.baselineProbeStatus).toBeUndefined();
+    // count_tokens probe returns no input_tokens in mock → estimate fallback.
+    expect(captured!.info?.baselineProbeStatus).toBe('estimate');
   });
 
   it('transforms provider-prefixed OpenAI chat but forwards through the generic upstream', async () => {
@@ -295,10 +298,12 @@ describe('proxy usage extraction', () => {
     await res.text();
     restore();
 
-    expect(upstreamRequests).toHaveLength(1);
-    expect(upstreamRequests[0]!.url).toBe('http://ocproxy.test/openai/v1/chat/completions');
-    expect(upstreamRequests[0]!.headers.get('authorization')).toBe('Bearer local-token');
-    const sent = JSON.parse(await upstreamRequests[0]!.text()) as any;
+    expect(upstreamRequests).toHaveLength(2);
+    // Request 0: count_tokens probe; Request 1: main forward.
+    const mainReq = upstreamRequests[1]!;
+    expect(mainReq.url).toBe('http://ocproxy.test/openai/v1/chat/completions');
+    expect(mainReq.headers.get('authorization')).toBe('Bearer local-token');
+    const sent = JSON.parse(await mainReq.text()) as any;
     const firstUser = sent.messages.find((m: any) => m.role === 'user');
     expect(firstUser.content[0].type).toBe('image_url');
   });
