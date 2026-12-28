@@ -1295,11 +1295,25 @@ async function main(): Promise<void> {
       }
 
       // Canary: surface unknown tag-shaped blocks so a Claude Code release
-      // that adds a new dynamic tag is caught within hours.
+      // that adds a new dynamic tag is caught within hours. Level 1 (warn) —
+      // a new tag needs a decision: add to DYNAMIC_BLOCK_TAGS (per-turn) or
+      // KNOWN_STATIC_TAGS (static) in src/core/transform.ts.
       if (e.info?.unknownStaticTags && e.info.unknownStaticTags.length > 0) {
         warn(
           `unknown tag(s) in static slab: ${e.info.unknownStaticTags.join(', ')}  ` +
             `— may need to add to DYNAMIC_BLOCK_TAGS (per-turn) or KNOWN_STATIC_TAGS (static) in src/core/transform.ts`,
+        );
+      }
+
+      // Level 2 (info): static-slab tags whose content churns within a
+      // session. Diagnostic, not a break — the tag is already known, it just
+      // changes per turn. Surfaced for visibility; the real alert signal
+      // (unknown tag) stays at warn.
+      if (e.info?.churningStaticTags && e.info.churningStaticTags.length > 0) {
+        status(
+          'process',
+          `churning static tag(s): ${e.info.churningStaticTags.join(', ')}  ` +
+            `— content changes per turn (cache-busting); consider DYNAMIC_BLOCK_TAGS`,
         );
       }
 
