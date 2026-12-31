@@ -747,6 +747,8 @@ const KNOWN_STATIC_TAGS = [
   'outputFormatting',
   'structuredWorkflow',
   'toolUseInstructions',
+  // MCP (Model Context Protocol) instructions — static configuration
+  'mcp_instructions',
 ] as const;
 
 function splitStaticDynamic(text: string): {
